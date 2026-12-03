@@ -47,11 +47,15 @@ NONE_FT = 99999.0
 
 LAYERS = {
     "ceiling": {
+        # Paleta dopasowana do Windy (Cloud base): fiolet = nisko (do ~800 ft), czerwień ≈ 1000 ft,
+        # niebieski ≈ 1250–1500 ft, zieleń od ~2500–3000 ft w górę. Fiolet ma 3 odcienie, żeby
+        # nadal było widać różnicę <200 / 200–500 / 500–800 ft.
         "title": "Podstawa chmur (ceiling)",
         "unit": "ft AGL",
-        "edges": [200, 500, 1000, 1500, 2500, 3500, 5000, 8000, 12000],
-        "labels": ["<200", "200–500", "500–1k", "1–1,5k", "1,5–2,5k", "2,5–3,5k", "3,5–5k", "5–8k", "8–12k", ">12k"],
-        "colors": ["#c026d3", "#e11d48", "#f97316", "#facc15", "#a3e635", "#22c55e", "#06b6d4", "#3b82f6", "#94a3b8", None],
+        "edges": [200, 500, 800, 1000, 1250, 1500, 2000, 3000, 5000, 12000],
+        "labels": ["<200", "200–500", "500–800", "0,8–1k", "1–1,25k", "1,25–1,5k", "1,5–2k", "2–3k", "3–5k", "5–12k", ">12k"],
+        "colors": ["#7b1fa2", "#9c3fbf", "#b565cf", "#cf6a7a", "#9c86b8", "#7e9ad0",
+                   "#6fb0c8", "#6cc08a", "#5fb85a", "#8fd16e", None],
         "lo": 50.0, "hi": 30000.0,
     },
     "cubase": {
