@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-build_tiles.py  –  DWD ICON-EU (Open Data) -> kafelki PNG 512 px (Web Mercator, XYZ)
+build_tiles.py  –  DWD ICON-EU (Open Data) -> siatki liczbowe WXG2 (raw DEFLATE) i pakiety offline
 
 Warstwy:
   ceiling  – podstawa chmur (ceiling) w ft AGL            (DWD: CEILING − HSURF)
@@ -9,7 +9,7 @@ Warstwy:
 
 Wyjście (katalog --out):
   index.json                                   lista klatek + legendy (czyta je aplikacja)
-  t/<run>/<warstwa>/<czas>/<z>/<x>/<y>.png     kafelki
+  g/<publikacja>/<warstwa>/<czas>/<region>.wxg    siatki liczbowe
   index.html                                   prosta strona informacyjna
 
 Źródło: https://opendata.dwd.de/weather/nwp/v1/m/icon-eu  (siatka natywna, trójkątna).
@@ -25,13 +25,13 @@ import re
 import shutil
 import sys
 import time
+import struct
+import zlib
 import urllib.error
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
-from PIL import Image
-from scipy.ndimage import map_coordinates
 from scipy.spatial import cKDTree
 
 # ─────────────────────────────── konfiguracja ───────────────────────────────
@@ -40,8 +40,19 @@ UA = "cloud-tiles-builder/1.0 (+github actions)"
 
 BBOX = (41.0, 62.0, 2.0, 36.0)        # lat_min, lat_max, lon_min, lon_max – obszar siatki i kafelków
 DLAT, DLON = 0.04, 0.06               # rozdzielczość siatki pośredniej (≈ 4–5 km)
-TILE = 512
-ZMIN, ZMAX = 2, 6                     # aplikacja wycina z z=6 wyższe poziomy (RadarWx.maxNativeZ = 6)
+REGIONS = {
+    "poland": (47.8, 55.9, 12.5, 25.8),
+    "centralEurope": (43.0, 59.0, 4.0, 34.0),
+    "full": BBOX,
+}
+FORMAT_VERSION = 2
+# Consecutive native model layers, bottom-up, with exact HHL interfaces.
+PROFILE_LEVELS = list(range(74, 51, -1))
+PROFILE_HEIGHT_SCALE = 25.0
+PROFILE_HEIGHT_OFFSET = -2000.0
+NODATA, NO_CLOUD = 65535, 65534
+# Values encoded as uint16: 25 ft or 10 m of visibility; raw DEFLATE.
+SCALES = {"ceiling": 25.0, "cubase": 25.0, "vis": 0.01}
 FT = 3.28084
 NONE_FT = 99999.0
 
@@ -143,12 +154,17 @@ def list_runs():
 
 # ─────────────────────────────── GRIB ───────────────────────────────
 
-def decode_grib(data):
+def decode_grib(data, param=None):
     import eccodes
     gid = eccodes.codes_new_from_message(data)
     try:
         eccodes.codes_set(gid, "missingValue", 1e30)
         vals = np.asarray(eccodes.codes_get_values(gid), dtype=np.float64)
+        if param == 'CLC':
+            units = str(eccodes.codes_get(gid, 'units')).strip().lower()
+            if units in ('1','fraction','proportion','numeric','(0 - 1)','(0-1)'):
+                vals = vals*100.0
+            # DWD CLC is in percent unless ecCodes explicitly reports a fraction.
     finally:
         eccodes.codes_release(gid)
     vals[vals >= 1e29] = np.nan
@@ -160,7 +176,7 @@ def fetch_field(param, run, step_h, level=None):
     if data is None:
         return None
     try:
-        return decode_grib(data)
+        return decode_grib(data, param)
     except Exception as e:                                       # noqa: BLE001
         log(f"  ! dekodowanie {param} nie powiodło się: {e}")
         return None
@@ -192,7 +208,7 @@ class Regridder:
         self.idx = idx
         self.w = w / w.sum(axis=1, keepdims=True)
         # punkty poza zasięgiem modelu (daleko od najbliższej komórki) -> NaN
-        self.far = d[:, 0] > 0.02          # ≈ 127 km na jednostkowej sferze
+        self.far = d[:, 0] > 0.003         # ~19 km; nie ekstrapoluj daleko poza siatkę
         self.shape = LAT.shape
 
     def apply(self, field, nearest=False):
@@ -216,15 +232,16 @@ def tf(values, lo, hi):
 
 
 def field_ceiling(ceil_m, hsurf_m):
-    invalid = ~np.isfinite(ceil_m) | (ceil_m < 0) | (ceil_m > 20000)
+    invalid = ~np.isfinite(ceil_m) | ~np.isfinite(hsurf_m)
     agl = np.maximum((ceil_m - hsurf_m) * FT, 0.0)
-    return np.where(invalid, NONE_FT, agl)
+    return np.where(invalid, np.nan, np.where((ceil_m < 0) | (ceil_m > 20000), NONE_FT, agl))
 
 
 def field_cubase(hbas_m, hsurf_m):
-    invalid = ~np.isfinite(hbas_m) | ~np.isfinite(hsurf_m) | (hbas_m == -500) | (hbas_m < -500) | (hbas_m > 20000) | (hbas_m < hsurf_m - 1)
+    invalid = ~np.isfinite(hbas_m) | ~np.isfinite(hsurf_m)
+    no_cloud = (hbas_m <= -500) | (hbas_m > 20000) | (hbas_m < hsurf_m - 1)
     agl = np.maximum((hbas_m - hsurf_m) * FT, 0.0)
-    return np.where(invalid, np.nan, agl)
+    return np.where(invalid, np.nan, np.where(no_cloud, NONE_FT, agl))
 
 
 def field_vis_km(qc, t2m, ps, rh2m):
@@ -237,105 +254,118 @@ def field_vis_km(qc, t2m, ps, rh2m):
     vis_fog = np.where(qc_gm3 > 1e-3, 3.912 / np.maximum(ext, 1e-6), 99.0)
     rh = np.clip(np.nan_to_num(rh2m, nan=0.0), 15.0, 100.0)
     vis_haze = np.where(np.nan_to_num(rh2m, nan=0.0) >= 90.0, 60.0 * np.exp(-2.5 * (rh - 15.0) / 80.0), 99.0)
-    return np.clip(np.minimum(vis_fog, vis_haze), 0.05, 30.0)
+    valid = np.isfinite(qc) & np.isfinite(t2m) & np.isfinite(ps) & np.isfinite(rh2m) & (ps > 0) & (t2m > 150)
+    return np.where(valid, np.clip(np.minimum(vis_fog, vis_haze), 0.05, 30.0), np.nan)
 
 
 # ─────────────────────────────── kafelki ───────────────────────────────
 
-def hex_rgb(h):
-    h = h.lstrip("#")
-    return tuple(int(h[i:i + 2], 16) for i in (0, 2, 4))
+def region_indices(regrid, region):
+    south, north, west, east = REGIONS[region]
+    # Include the nearest outer cell centers for the rectangular region.
+    i0 = max(0, int(np.floor((south - BBOX[0]) / DLAT + 1e-8)))
+    i1 = min(len(regrid.glat)-1, int(np.ceil((north-BBOX[0])/DLAT-1e-8)))
+    j0 = max(0, int(np.floor((west-BBOX[2])/DLON+1e-8)))
+    j1 = min(len(regrid.glon)-1, int(np.ceil((east-BBOX[2])/DLON-1e-8)))
+    return i0, i1, j0, j1
 
 
-def build_palette(cfg):
-    pal, alpha = [], []
-    for c in cfg["colors"]:
-        if c is None:
-            pal += [0, 0, 0]
-            alpha.append(0)
-        else:
-            pal += list(hex_rgb(c))
-            alpha.append(232)
-    return pal, bytes(alpha)
+def encode_grid(grid, regrid, region, layer):
+    i0, i1, j0, j1 = region_indices(regrid, region)
+    v = grid[i0:i1+1, j0:j1+1]
+    good = np.isfinite(v)
+    q = np.full(v.shape, NODATA, dtype='<u2')
+    no_cloud = good & (v >= NONE_FT) if layer != 'vis' else np.zeros(v.shape, bool)
+    numeric = good & ~no_cloud
+    # Floor to preserve class thresholds (all thresholds divisible by scale).
+    q[numeric] = np.clip(np.floor(v[numeric]/SCALES[layer]+1e-9), 0, NO_CLOUD-1).astype('<u2')
+    q[no_cloud] = NO_CLOUD
+    h, w = q.shape
+    header = struct.pack('<4sIIiiii', b'WXG2', w, h, round(regrid.glat[i0]*1e6), round(regrid.glon[j0]*1e6), round(DLAT*1e6), round(DLON*1e6))
+    # Byte shuffle improves compression without changing values.
+    raw = q.view(np.uint8).reshape(-1,2).T.copy().tobytes()
+    c = zlib.compressobj(6, zlib.DEFLATED, -15)
+    return header + c.compress(raw) + c.flush()
 
 
-def tile_range(z):
-    n = 2 ** z
-
-    def merc_y(lat):
-        s = math.sin(math.radians(lat))
-        return 0.5 - math.log((1 + s) / (1 - s)) / (4 * math.pi)
-
-    x0 = int(math.floor((BBOX[2] + 180) / 360 * n))
-    x1 = int(math.floor((BBOX[3] + 180) / 360 * n))
-    y0 = int(math.floor(merc_y(BBOX[1]) * n))
-    y1 = int(math.floor(merc_y(BBOX[0]) * n))
-    return range(max(0, x0), min(n - 1, x1) + 1), range(max(0, y0), min(n - 1, y1) + 1)
-
-
-def png_bytes(img, **kw):
-    b = io.BytesIO()
-    img.save(b, format="PNG", optimize=True, **kw)
-    return b.getvalue()
-
-
-def make_tile(grid_t, edges_t, nodata, z, x, y, glat0, glon0, nearest=False):
-    """Zwraca indeksy klas (uint8) 512×512. NaN / poza siatką -> klasa `nodata`."""
-    n = 2 ** z
-    i = np.arange(TILE) + 0.5
-    px = (x * TILE + i) / (TILE * n)
-    py = (y * TILE + i) / (TILE * n)
-    lon = px * 360.0 - 180.0
-    lat = np.degrees(np.arctan(np.sinh(np.pi * (1 - 2 * py))))
-    gj = (lon - glon0) / DLON
-    gi = (lat - glat0) / DLAT
-    GI, GJ = np.meshgrid(gi, gj, indexing="ij")
-    inside = (GI >= 0) & (GI <= grid_t.shape[0] - 1) & (GJ >= 0) & (GJ <= grid_t.shape[1] - 1)
-    vals = map_coordinates(grid_t, [GI, GJ], order=0 if nearest else 1, mode="nearest")
-    cls = np.searchsorted(edges_t, np.nan_to_num(vals, nan=0.0), side="right").astype(np.uint8)
-    cls[~inside | ~np.isfinite(vals)] = nodata
-    return cls
+def encode_volume(grids, regrid, region, height=False):
+    i0, i1, j0, j1 = region_indices(regrid, region)
+    a = grids[:, i0:i1+1, j0:j1+1]
+    valid = np.isfinite(a)
+    n, h, w = a.shape
+    if height:
+        q = np.full(a.shape, 65535, dtype='<u2')
+        q[valid] = np.clip(np.round((a[valid] - PROFILE_HEIGHT_OFFSET)/PROFILE_HEIGHT_SCALE),0,65534).astype('<u2')
+        raw = q.view(np.uint8).reshape(-1,2).T.copy().tobytes()
+    else:
+        q = np.full(a.shape, 255, dtype=np.uint8)
+        # CLC fraction already converted to percent by GRIB decoder. 10% steps.
+        q[valid] = np.clip(np.round(a[valid]/10),0,10).astype(np.uint8)
+        raw = q.tobytes(order='C')
+    head = struct.pack('<4sIIiiiiI', b'WXH2' if height else b'WXV2', w,h,round(regrid.glat[i0]*1e6),round(regrid.glon[j0]*1e6),round(DLAT*1e6),round(DLON*1e6),n)
+    c = zlib.compressobj(5,zlib.DEFLATED,-15)
+    return head+c.compress(raw)+c.flush()
 
 
-def write_layer_frame(out_dir, rel_path, grid_t, cfg, transparent_png, pool):
-    edges_t = np.log10(np.array(cfg["edges"], dtype=np.float64))
-    pal, alpha = build_palette(cfg)                 # len(edges)+1 klas
-    nodata = len(cfg["edges"]) + 1                  # dodatkowa, zawsze przezroczysta
-    pal = pal + [0, 0, 0]
-    alpha = alpha + bytes([0])
-    alpha_arr = np.frombuffer(alpha, dtype=np.uint8)
-    full_pal = pal + [0] * (768 - len(pal))
-    glat0, glon0 = BBOX[0], BBOX[2]
-
-    jobs = []
-    for z in range(ZMIN, ZMAX + 1):
-        xs, ys = tile_range(z)
-        for x in xs:
-            for y in ys:
-                jobs.append((z, x, y))
-
-    def work(job):
-        z, x, y = job
-        cls = make_tile(grid_t, edges_t, nodata, z, x, y, glat0, glon0, nearest=cfg.get("nearest", False))
-        path = os.path.join(out_dir, rel_path, str(z), str(x))
-        os.makedirs(path, exist_ok=True)
-        fn = os.path.join(path, f"{y}.png")
-        if not np.any(alpha_arr[cls] > 0):
-            with open(fn, "wb") as f:
-                f.write(transparent_png)
-            return
-        im = Image.fromarray(cls, mode="P")
-        im.putpalette(full_pal)
-        with open(fn, "wb") as f:
-            f.write(png_bytes(im, transparency=alpha))
-
-    list(pool.map(work, jobs))
+def load_profile_heights(anchor, runs, regrid):
+    """HHL is time invariant. Fetch once, not for each hourly forecast."""
+    hs = []
+    levels = [PROFILE_LEVELS[0]+1]+PROFILE_LEVELS
+    def one(level):
+        for r in [anchor]+[x for x in runs if x<anchor][:2]:
+            v=fetch_field('HHL',r,0,level)
+            if v is not None and len(v) > int(regrid.sel.max()): return regrid.apply(v,nearest=True)*FT
+        return None
+    with ThreadPoolExecutor(max_workers=5) as ex:
+        hs=list(ex.map(one,levels))
+    if any(v is None for v in hs):
+        log('UWAGA: HHL niekompletne – publikuję warstwy powierzchniowe bez profilu CLC.')
+        return None
+    heights = np.stack(hs).astype(np.float32)
+    # All valid cells must have strictly ordered half levels. Reject an incorrect HHL layout.
+    finite = np.isfinite(heights).all(axis=0)
+    if not finite.any() or np.any(np.diff(heights[:,finite],axis=0) <= 0):
+        log('UWAGA: HHL ma nieprawidłową kolejność poziomów – profil pominięty.')
+        return None
+    return heights
 
 
-def transparent_tile():
-    im = Image.new("P", (TILE, TILE), 0)
-    im.putpalette([0, 0, 0] * 256)
-    return png_bytes(im, transparency=bytes([0]))
+def load_profile_clouds(run, step, regrid):
+    """Direct native CLC, not an RH-derived cloud estimate."""
+    def one(level):
+        v = fetch_field('CLC',run,step,level)
+        if v is None or len(v) <= int(regrid.sel.max()): return np.full(regrid.shape,np.nan,dtype=np.float32)
+        grid = regrid.apply(v,nearest=True).astype(np.float32)
+        return np.where((grid>=0)&(grid<=100.01),grid,np.nan)
+    with ThreadPoolExecutor(max_workers=5) as ex:
+        values=list(ex.map(one,PROFILE_LEVELS))
+    return np.stack(values)
+
+
+def write_profile_volume(out_dir, rel, grids, regrid, entries, height=False):
+    os.makedirs(os.path.join(out_dir,rel),exist_ok=True)
+    for region in REGIONS:
+        path=f'{rel}/{region}.wxg'
+        with open(os.path.join(out_dir,path),'wb') as f: f.write(encode_volume(grids,regrid,region,height))
+        entries[region].append('/'+path)
+
+
+def write_packs(out_dir, index, entries, tag):
+    # WXP2: magic, entry count, then (path byte length, data length, UTF-8 path, WXG2 bytes).
+    index['packs'] = {}
+    for region, paths in entries.items():
+        rel = f'p/{tag}/{region}.wxp'
+        dest = os.path.join(out_dir, rel)
+        os.makedirs(os.path.dirname(dest), exist_ok=True)
+        with open(dest, 'wb') as f:
+            f.write(struct.pack('<4sI', b'WXP2', len(paths)))
+            for path in paths:
+                with open(os.path.join(out_dir, path.lstrip('/')), 'rb') as source:
+                    data = source.read()
+                name = path.encode('utf-8')
+                f.write(struct.pack('<II', len(name), len(data)))
+                f.write(name); f.write(data)
+        index['packs'][region] = {'path': '/' + rel, 'bytes': os.path.getsize(dest), 'count': len(paths)}
 
 
 # ─────────────────────────────── pobieranie klatek ───────────────────────────────
@@ -359,7 +389,7 @@ def plan_frames(anchor, runs, past_h, max_step_h):
     frames = []
     for off in range(-past_h, max_step_h + 1):
         t = anchor + dt.timedelta(hours=off)
-        cands = [r for r in runs if r <= t and (t - r).total_seconds() / 3600.0 <= max_step_h]
+        cands = [r for r in runs if r <= anchor and r <= t and (t - r).total_seconds() / 3600.0 <= max_step_h]
         if not cands:
             continue
         r = max(cands)
@@ -400,37 +430,53 @@ def layer_fields(raw, hsurf):
     return out
 
 
-def build(out_dir, frames_raw_iter, regrid, hsurf, run_anchor, args, published):
-    tmp_png = transparent_tile()
-    index = {
-        "version": 1,
-        "generated": int(time.time()),
-        "run": run_anchor.strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "tileSize": TILE, "minZoom": ZMIN, "maxZoom": ZMAX, "bbox": list(BBOX),
-        "attribution": "Quelle: Deutscher Wetterdienst (DWD), ICON-EU. Daten verändert (Raster, Farbskala, pochodna widzialność).",
-        "layers": {},
-    }
+def build(out_dir, frames_raw_iter, regrid, hsurf, run_anchor, args, published, profile_heights=None):
+    generated = int(time.time())
+    tag = run_anchor.strftime('%Y%m%dT%H') + '-' + str(generated)
+    index = {"version": FORMAT_VERSION, "generated": generated,
+             "run": run_anchor.strftime("%Y-%m-%dT%H:%M:%SZ"),
+             "bbox": list(BBOX), "format": "wxg2-deflate-shuffle-u16",
+             "regions": {k: list(v) for k,v in REGIONS.items()},
+             "attribution": "Quelle: Deutscher Wetterdienst (DWD), ICON-EU. Daten verändert (Raster, pochodna widzialność).",
+             "layers": {}}
+    entries = {k: [] for k in REGIONS}
     for k in LAYER_ORDER:
         cfg = LAYERS[k]
-        legend = []
-        for lab, col in zip(cfg["labels"], cfg["colors"]):
-            if col:
-                legend.append({"label": lab, "color": col})
-        index["layers"][k] = {"title": cfg["title"], "unit": cfg["unit"], "legend": legend, "frames": []}
-
-    run_tag = run_anchor.strftime("%Y%m%dT%H")
-    with ThreadPoolExecutor(max_workers=4) as pool:
-        for valid, raw in frames_raw_iter:
-            vtag = valid.strftime("%Y%m%dT%H")
-            fields = layer_fields(raw, hsurf)
-            for k, field in fields.items():
-                cfg = LAYERS[k]
-                grid = regrid.apply(field, nearest=cfg.get("nearest", False))
-                grid_t = tf(grid, cfg["lo"], cfg["hi"])
-                rel = f"t/{run_tag}/{k}/{vtag}"
-                write_layer_frame(out_dir, rel, grid_t, cfg, tmp_png, pool)
-                index["layers"][k]["frames"].append({"time": int(valid.timestamp()), "path": "/" + rel})
-            log(f"  klatka {vtag} gotowa ({', '.join(fields)})")
+        legend = [{"label": lab, "color": col or "transparent"} for lab,col in zip(cfg['labels'], cfg['colors'])]
+        if k == 'cubase': legend.append({"label": "Brak Cu", "color": "transparent"})
+        index['layers'][k] = {"title": cfg['title'], "unit": cfg['unit'], "legend": legend,
+                              "edges": cfg['edges'], "scale": SCALES[k], "frames": []}
+    if profile_heights is not None:
+        hp=f'g/{tag}/profile/heights'
+        write_profile_volume(out_dir,hp,profile_heights,regrid,entries,height=True)
+        index['profile']={'heightsPath':'/'+hp, 'levels':PROFILE_LEVELS, 'heightScale':PROFILE_HEIGHT_SCALE,
+                          'heightOffset':PROFILE_HEIGHT_OFFSET, 'frames':[]}
+    for valid, raw in frames_raw_iter:
+        vtag = valid.strftime('%Y%m%dT%H')
+        fields = layer_fields(raw, hsurf)
+        for k, field in fields.items():
+            # Nearest preserves masks and threshold boundaries, without fictitious interpolation across clear areas.
+            grid = regrid.apply(field, nearest=True)
+            rel = f'g/{tag}/{k}/{vtag}'
+            os.makedirs(os.path.join(out_dir, rel), exist_ok=True)
+            for region in REGIONS:
+                path = f'{rel}/{region}.wxg'
+                data = encode_grid(grid, regrid, region, k)
+                with open(os.path.join(out_dir,path),'wb') as f: f.write(data)
+                entries[region].append('/'+path)
+            index['layers'][k]['frames'].append({'time': int(valid.timestamp()), 'path': '/'+rel})
+        if profile_heights is not None and raw.get('_cloudProfile') is not None:
+            clouds=raw['_cloudProfile']
+            if np.isfinite(clouds).any():
+                rel=f'g/{tag}/profile/{vtag}'
+                write_profile_volume(out_dir,rel,clouds,regrid,entries)
+                index['profile']['frames'].append({'time':int(valid.timestamp()),'path':'/'+rel})
+        log(f'  klatka {vtag} gotowa ({", ".join(fields)})')
+    write_packs(out_dir, index, entries, tag)
+    for region, pack in index['packs'].items():
+        log(f"  Pakiet {region}: {pack['bytes']/1e6:.2f} MB / {pack['count']} plików")
+    if 'profile' in index:
+        log(f"  Profile CLC: {len(index['profile']['frames'])}/{len(index['layers']['ceiling']['frames'])} godzin")
     return index
 
 
@@ -459,8 +505,8 @@ def already_published(url, run_anchor):
         return False
     try:
         j = json.loads(data)
-        return j.get("run") == run_anchor.strftime("%Y-%m-%dT%H:%M:%SZ") and \
-            all(len(l.get("frames", [])) > 0 for l in j.get("layers", {}).values())
+        return j.get("version") == FORMAT_VERSION and j.get("run") == run_anchor.strftime("%Y-%m-%dT%H:%M:%SZ") and \
+            all(j.get("layers", {}).get(k, {}).get("frames") for k in LAYER_ORDER) and all(j.get("packs", {}).get(k) for k in REGIONS)
     except Exception:                                            # noqa: BLE001
         return False
 
@@ -473,6 +519,7 @@ def main():
     ap.add_argument("--published", default="", help="URL index.json już opublikowanego serwisu (pomija budowanie, gdy ten sam przebieg)")
     ap.add_argument("--selftest", action="store_true", help="dane syntetyczne, bez DWD i eccodes")
     ap.add_argument("--force", action="store_true")
+    ap.add_argument("--surface-only", action="store_true", help="debug/awaryjnie: bez natywnych pól CLC/HHL")
     args = ap.parse_args()
 
     if args.selftest:
@@ -493,6 +540,7 @@ def main():
 
     clat, clon, hsurf = load_static(anchor, runs)
     regrid = Regridder(clat, clon)
+    profile_heights = None if args.surface_only else load_profile_heights(anchor,runs,regrid)
     plan = plan_frames(anchor, runs, args.past_hours, args.max_step)
     log(f"Klatek do zrobienia: {len(plan)}")
 
@@ -506,11 +554,13 @@ def main():
             if raw is None:
                 log(f"  pominięto {valid:%d %H}Z (brak CEILING z przebiegu {run:%d %H}Z +{step}h)")
                 continue
+            if profile_heights is not None:
+                raw['_cloudProfile'] = load_profile_clouds(run,step,regrid)
             yield valid, raw
 
-    index = build(args.out, gen(), regrid, hsurf, anchor, args, args.published)
-    if not any(l["frames"] for l in index["layers"].values()):
-        log("Nie powstała żadna klatka – przerywam.")
+    index = build(args.out, gen(), regrid, hsurf, anchor, args, args.published, profile_heights)
+    if not all(l["frames"] for l in index["layers"].values()):
+        log("Brak pełnego zestawu warstw – zachowuję poprzednią publikację.")
         set_output("changed", "false")
         return 1
     write_site(args.out, index)
@@ -533,21 +583,24 @@ def selftest(args):
         shutil.rmtree(out)
     os.makedirs(out, exist_ok=True)
 
+    ground = regrid.apply(hs, nearest=True)*FT
+    heights = np.stack([ground + k*200.0 for k in range(len(PROFILE_LEVELS)+1)]).astype(np.float32)
     def gen():
         for h in range(-1, 3):
             valid = anchor + dt.timedelta(hours=h)
             ph = 0.4 * h
             cloudy = np.sin((lat + ph) * 0.6) * np.cos((lon - ph) * 0.5)
-            ceil_m = np.where(cloudy > 0.0, hs + 100 + 2500 * (1 - cloudy), np.nan)
-            hb = np.where(cloudy < -0.3, hs + 1500 + 1500 * (-cloudy), np.nan)
+            ceil_m = np.where(cloudy > 0.0, hs + 100 + 2500 * (1 - cloudy), 30000.)
+            hb = np.where(cloudy < -0.3, hs + 1500 + 1500 * (-cloudy), -500.)
             qc = np.where(cloudy > 0.85, 3e-4, 0.0)
             yield valid, {
                 "CEILING": ceil_m, "HBAS_CON": hb, "QC": qc,
                 "T_2M": np.full(n, 278.0), "PS": np.full(n, 98000.0),
                 "RELHUM_2M": 70 + 30 * np.clip(cloudy, 0, 1),
+                "_cloudProfile": np.stack([regrid.apply(np.where((cloudy>0.3)&(k>=2)&(k<=7),80.,0.),nearest=True) for k in range(len(PROFILE_LEVELS))]).astype(np.float32),
             }
 
-    index = build(out, gen(), regrid, hs, anchor, args, "")
+    index = build(out, gen(), regrid, hs, anchor, args, "", None if args.surface_only else heights)
     write_site(out, index)
     log("selftest OK ->", out)
     return 0
