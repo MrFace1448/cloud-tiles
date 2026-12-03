@@ -47,31 +47,30 @@ NONE_FT = 99999.0
 
 LAYERS = {
     "ceiling": {
-        # Paleta dopasowana do Windy (Cloud base): fiolet = nisko (do ~800 ft), czerwień ≈ 1000 ft,
-        # niebieski ≈ 1250–1500 ft, zieleń od ~2500–3000 ft w górę. Fiolet ma 3 odcienie, żeby
-        # nadal było widać różnicę <200 / 200–500 / 500–800 ft.
+        # Uproszczona skala ceiling (ft AGL).
         "title": "Podstawa chmur (ceiling)",
         "unit": "ft AGL",
-        "edges": [200, 500, 800, 1000, 1250, 1500, 2000, 3000, 5000, 12000],
-        "labels": ["<200", "200–500", "500–800", "0,8–1k", "1–1,25k", "1,25–1,5k", "1,5–2k", "2–3k", "3–5k", "5–12k", ">12k"],
-        "colors": ["#7b1fa2", "#9c3fbf", "#b565cf", "#cf6a7a", "#9c86b8", "#7e9ad0",
-                   "#6fb0c8", "#6cc08a", "#5fb85a", "#8fd16e", None],
+        "edges": [500, 1000, 1500, 3000],
+        "labels": ["<500", "500–1000", "1000–1500", "1500–3000", "≥3000"],
+        "colors": ["#9333EA", "#DC2626", "#F97316", "#FACC15", None],
         "lo": 50.0, "hi": 30000.0,
     },
     "cubase": {
         "title": "Podstawa Cu (konwekcja)",
         "unit": "ft AGL",
-        "edges": [1000, 2000, 3000, 4000, 5000, 6000, 8000],
-        "labels": ["<1k", "1–2k", "2–3k", "3–4k", "4–5k", "5–6k", "6–8k", ">8k"],
-        "colors": ["#ef4444", "#f97316", "#facc15", "#84cc16", "#22c55e", "#14b8a6", "#3b82f6", "#6366f1"],
-        "lo": 100.0, "hi": 30000.0,
+        "edges": [500, 1000, 1500, 3000, 5000],
+        "labels": ["<500", "500–1000", "1000–1500", "1500–3000", "3000–5000", "≥5000"],
+        "colors": ["#9333EA", "#DC2626", "#F97316", "#FACC15", "#22C55E", "#60A5FA"],
+        "lo": 50.0, "hi": 30000.0,
+        "nearest": True,  # preserve convection mask, do not blend with missing values
     },
     "vis": {
         "title": "Widzialność / mgła (szacunek)",
         "unit": "km",
-        "edges": [0.2, 0.5, 1, 2, 5, 8],
-        "labels": ["<0,2", "0,2–0,5", "0,5–1", "1–2", "2–5", "5–8", ">8"],
-        "colors": ["#7e22ce", "#c026d3", "#e11d48", "#f97316", "#facc15", "#93c5fd", None],
+        # Skala widzialności do planowania VFR (km).
+        "edges": [2, 5, 8, 10, 15],
+        "labels": ["<2", "2–5", "5–8", "8–10", "10–15", "≥15"],
+        "colors": ["#9333EA", "#DC2626", "#F97316", "#FACC15", "#60A5FA", None],
         "lo": 0.05, "hi": 30.0,
     },
 }
@@ -196,7 +195,11 @@ class Regridder:
         self.far = d[:, 0] > 0.02          # ≈ 127 km na jednostkowej sferze
         self.shape = LAT.shape
 
-    def apply(self, field):
+    def apply(self, field, nearest=False):
+        if nearest:
+            out = field[self.sel][self.idx[:, 0]].copy()
+            out[self.far] = np.nan
+            return out.reshape(self.shape)
         v = field[self.sel][self.idx]
         ok = np.isfinite(v)
         w = self.w * ok
@@ -219,9 +222,9 @@ def field_ceiling(ceil_m, hsurf_m):
 
 
 def field_cubase(hbas_m, hsurf_m):
-    invalid = ~np.isfinite(hbas_m) | (hbas_m <= 0) | (hbas_m > 20000)
+    invalid = ~np.isfinite(hbas_m) | ~np.isfinite(hsurf_m) | (hbas_m == -500) | (hbas_m < -500) | (hbas_m > 20000) | (hbas_m < hsurf_m - 1)
     agl = np.maximum((hbas_m - hsurf_m) * FT, 0.0)
-    return np.where(invalid, NONE_FT, agl)
+    return np.where(invalid, np.nan, agl)
 
 
 def field_vis_km(qc, t2m, ps, rh2m):
@@ -276,7 +279,7 @@ def png_bytes(img, **kw):
     return b.getvalue()
 
 
-def make_tile(grid_t, edges_t, nodata, z, x, y, glat0, glon0):
+def make_tile(grid_t, edges_t, nodata, z, x, y, glat0, glon0, nearest=False):
     """Zwraca indeksy klas (uint8) 512×512. NaN / poza siatką -> klasa `nodata`."""
     n = 2 ** z
     i = np.arange(TILE) + 0.5
@@ -288,7 +291,7 @@ def make_tile(grid_t, edges_t, nodata, z, x, y, glat0, glon0):
     gi = (lat - glat0) / DLAT
     GI, GJ = np.meshgrid(gi, gj, indexing="ij")
     inside = (GI >= 0) & (GI <= grid_t.shape[0] - 1) & (GJ >= 0) & (GJ <= grid_t.shape[1] - 1)
-    vals = map_coordinates(grid_t, [GI, GJ], order=1, mode="nearest")
+    vals = map_coordinates(grid_t, [GI, GJ], order=0 if nearest else 1, mode="nearest")
     cls = np.searchsorted(edges_t, np.nan_to_num(vals, nan=0.0), side="right").astype(np.uint8)
     cls[~inside | ~np.isfinite(vals)] = nodata
     return cls
@@ -313,7 +316,7 @@ def write_layer_frame(out_dir, rel_path, grid_t, cfg, transparent_png, pool):
 
     def work(job):
         z, x, y = job
-        cls = make_tile(grid_t, edges_t, nodata, z, x, y, glat0, glon0)
+        cls = make_tile(grid_t, edges_t, nodata, z, x, y, glat0, glon0, nearest=cfg.get("nearest", False))
         path = os.path.join(out_dir, rel_path, str(z), str(x))
         os.makedirs(path, exist_ok=True)
         fn = os.path.join(path, f"{y}.png")
@@ -422,7 +425,7 @@ def build(out_dir, frames_raw_iter, regrid, hsurf, run_anchor, args, published):
             fields = layer_fields(raw, hsurf)
             for k, field in fields.items():
                 cfg = LAYERS[k]
-                grid = regrid.apply(field)
+                grid = regrid.apply(field, nearest=cfg.get("nearest", False))
                 grid_t = tf(grid, cfg["lo"], cfg["hi"])
                 rel = f"t/{run_tag}/{k}/{vtag}"
                 write_layer_frame(out_dir, rel, grid_t, cfg, tmp_png, pool)
