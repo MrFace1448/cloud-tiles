@@ -58,7 +58,9 @@ jobs:
           for p in root.glob('wind_*.json'):
               if p.name not in current and p.name.split('_')[1] not in runs: p.unlink()
           PY
-          git add wind
+          git add -A wind
           if git diff --cached --quiet; then exit 0; fi
+          # Single orphan commit + force push: ~9 MB per run must not accumulate in history.
+          git checkout --orphan publish-tmp
           git commit -m 'Publish NOAA GFS wind'
-          git push origin HEAD:refs/heads/wind-data
+          git push --force origin HEAD:refs/heads/wind-data
