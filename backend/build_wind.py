@@ -16,10 +16,10 @@ import requests
 import eccodes as ec
 
 UTC = dt.timezone.utc
-LEVELS = (1000, 950, 850, 700, 500)
+LEVELS = (1000, 950, 850, 700, 500, 400, 300, 250, 200, 150)  # up to ~FL446
 LAT0, LAT1, LON0, LON1, STEP = 35, 65, -15, 40, .25
 ROWS, COLS = round((LAT1-LAT0)/STEP)+1, round((LON1-LON0)/STEP)+1
-HOURS = (3, 6, 9, 12, 15)
+HOURS = tuple(range(0, 25, 3)) + (30, 36, 42, 48)  # f000..f024 co 3 h, potem co 6 h do +48 h
 FILTER = 'https://nomads.ncep.noaa.gov/cgi-bin/filter_gfs_0p25.pl'
 
 
